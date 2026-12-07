@@ -15,6 +15,7 @@
     collecting: "采集中",
     draining: "排空中",
     stopped: "已停收",
+    halted: "已断电停收",
   };
 
   const el = (id) => document.getElementById(id);
@@ -115,7 +116,10 @@
       banner.classList.add("success");
       banner.classList.remove("hidden");
     } else if (state === "failed") {
-      banner.textContent = `停机失败：${snap.failure_reason || "未能在断电前完成关库"}`;
+      banner.textContent =
+        `停机失败：${snap.failure_reason || "未能在断电前完成关库"}。` +
+        "两路已停止收数；断电前已落库的读数保留在 SQLite；" +
+        "其余已受理读数固定在需补传清单中。";
       banner.classList.add("failure");
       banner.classList.remove("hidden");
     } else if (state === "reserved") {
@@ -145,10 +149,11 @@
       card.querySelector(".delay-time").textContent = `${info.delay_ms} ms`;
 
       card.querySelector(".stop-btn").disabled = info.state !== "collecting";
-      // 试送 stays clickable for the whole drill: after a path stops the
-      // page must be able to show that the reading is refused.
+      // 试送 stays clickable once the drill has started, including after a
+      // power cut, so the operator can see the path refuse the reading.
+      // While a path is still collecting it is accepted normally.
       card.querySelector(".push-btn").disabled =
-        state === "closed" || state === "failed" || state === "idle";
+        state === "idle" || state === "closed";
       card.querySelector(".cancel-btn").disabled = info.in_flight.length === 0;
 
       setList(card, ".committed-list", ".committed-count", info.committed);
@@ -234,7 +239,7 @@
       });
       render(res.state);
       if (res.reading.status === "rejected") {
-        log(`${LABELS[name]} 已停收，拒收新读数（试送被拒）。`, "alert");
+        log(`${LABELS[name]} 已停收或已断电，拒收新读数（试送被拒，未记入清单）。`, "alert");
       } else if (res.reading.status === "committed") {
         log(`试送读数 ${res.reading.id} = ${value} 已落库。`, "ok");
       } else {
@@ -272,10 +277,10 @@
 
   async function doReset() {
     try {
-      const snap = await api("/api/reset", { method: "POST" });
-      render(snap);
-      // Reset starts a fresh drill with default parameters; reload so the
-      // form inputs show those defaults instead of the stale values.
+      render(await api("/api/reset", { method: "POST" }));
+      // Reset starts a fresh drill on a new database. The old round's
+      // committed rows stay in their own SQLite file; reload so the form
+      // inputs show the defaults and no stale list survives.
       window.location.reload();
     } catch (err) {
       log(`重置失败：${err.message}`, "alert");

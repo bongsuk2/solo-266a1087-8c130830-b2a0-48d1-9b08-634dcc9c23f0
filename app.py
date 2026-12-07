@@ -17,13 +17,38 @@ DB_PATH = os.path.join(DATA_DIR, "readings.db")
 _lock = threading.Lock()
 _drill = None
 _generation = 0
+_startup_round = True   # pick a non-destructive generation on first use
 
 
 def _db_path_for(generation: int) -> str:
-    # A fresh reset uses a new file so nothing from the prior run leaks in.
+    # Each round gets its own file, so a restart or reset never overwrites
+    # rows committed by an earlier round (the operator still needs them).
     if generation == 0:
         return DB_PATH
     return os.path.join(DATA_DIR, f"readings-{generation}.db")
+
+
+def _next_generation_on_disk() -> int:
+    """Generation after the highest database file left by earlier runs.
+
+    Used on startup: a new process must not erase the previous round's
+    SQLite file, which holds the readings committed before the outage.
+    """
+    gen = 0
+    if os.path.isdir(DATA_DIR):
+        for name in os.listdir(DATA_DIR):
+            stem, ext = os.path.splitext(name)
+            if ext != ".db":
+                continue
+            if stem == "readings":
+                gen = max(gen, 1)       # readings.db is generation 0, used
+            elif stem.startswith("readings-"):
+                try:
+                    gen = max(gen, int(stem.split("-", 1)[1]) + 1)
+                except ValueError:
+                    pass
+    return gen
+
 
 COLLECTORS = ("collector_a", "collector_b")
 LABELS = {"collector_a": "采集路 A", "collector_b": "采集路 B"}
@@ -32,46 +57,57 @@ DEFAULT_COUNTDOWN_S = 15.0
 DEFAULT_CLOSE_RESERVE_S = 5.0
 
 
+def _new_drill(generation: int) -> drill.Drill:
+    """Build a fresh drill on the database file for this round."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    worker = drill.IngestWorker(_db_path_for(generation))
+    collectors = {
+        name: drill.Collector(name, delay_ms=DEFAULT_DELAYS_MS[name])
+        for name in COLLECTORS
+    }
+    for c in collectors.values():
+        c.bind(worker)
+    d = drill.Drill(worker, collectors)
+    d.configure(DEFAULT_COUNTDOWN_S, DEFAULT_CLOSE_RESERVE_S,
+                dict(DEFAULT_DELAYS_MS))
+    return d
+
+
 def get_drill() -> drill.Drill:
-    global _drill
+    global _drill, _generation, _startup_round
     with _lock:
         if _drill is None:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            path = _db_path_for(_generation)
-            for suffix in ("", "-wal", "-shm"):
-                stale = path + suffix
-                if os.path.exists(stale):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
-            worker = drill.IngestWorker(path)
-            collectors = {
-                name: drill.Collector(name, delay_ms=DEFAULT_DELAYS_MS[name])
-                for name in COLLECTORS
-            }
-            for c in collectors.values():
-                c.bind(worker)
-            d = drill.Drill(worker, collectors)
-            d.configure(DEFAULT_COUNTDOWN_S, DEFAULT_CLOSE_RESERVE_S,
-                        dict(DEFAULT_DELAYS_MS))
-            _drill = d
+            if _startup_round:
+                # First round in this process: never reuse (and so never
+                # truncate) a database left by a previous run; its committed
+                # rows are the record of what landed before the outage.
+                _generation = _next_generation_on_disk()
+                _startup_round = False
+            _drill = _new_drill(_generation)
         return _drill
 
 
 def reset_drill() -> drill.Drill:
-    """Discard the current drill and start a clean one (test convenience)."""
-    global _drill, _generation
+    """Discard the current drill and start a clean one.
+
+    The old round is torn down immediately (its simulated write delays are
+    abandoned, not waited out); its committed rows stay in the old
+    database file.  The new round starts on a new file.
+    """
+    global _drill, _generation, _startup_round
     with _lock:
         old = _drill
         _drill = None
         _generation += 1
+        _startup_round = False
+        new = _new_drill(_generation)
+        _drill = new
     if old is not None:
         try:
-            old.worker.close()
-        except Exception:
-            pass
-    return get_drill()
+            old.reset()
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"[reset] old round cleanup failed: {exc!r}", flush=True)
+    return new
 
 
 @app.route("/")
@@ -163,12 +199,12 @@ def api_close():
 def api_fail_fast():
     """Test/ops hook: time's up without an orderly close -> 停机失败."""
     d = get_drill()
-    with d._lock:
-        if d.state in (drill.IDLE, drill.CLOSED, drill.FAILED):
-            return jsonify({"error": "当前状态不能判停机失败"}), 409
-        d.state = drill.FAILED
-        if not d.failure_reason:
-            d.failure_reason = "断电时刻已到，数据库仍未关闭"
+    if d.state in (drill.IDLE, drill.CLOSED, drill.FAILED):
+        return jsonify({"error": "当前状态不能判停机失败"}), 409
+    # Go through the drill so the power cut *freezes* both paths and the
+    # writer, exactly as the deadline watchdog does.  A flag-only failure
+    # would keep accepting pushes and let late writes land.
+    d._fail_shutdown("断电时刻已到，数据库仍未关闭")
     return jsonify(d.snapshot())
 
 

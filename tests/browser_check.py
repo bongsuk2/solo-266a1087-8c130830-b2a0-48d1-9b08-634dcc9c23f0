@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 
 from playwright.sync_api import sync_playwright
 
@@ -113,9 +114,47 @@ def main():
         page.wait_for_timeout(5200)
         check(page.inner_text("#status-badge") == "停机失败", "来不及关库时报停机失败")
         check("停机失败" in page.inner_text("#close-banner"), "失败横幅显示原因")
+        # Paths already stopped stay "已停收"; a path still collecting at
+        # the deadline becomes "已断电停收". Either way neither collects.
+        halted = ("已停收", "已断电停收")
+        check(page.inner_text("#state-collector_a") in halted and
+              page.inner_text("#state-collector_b") in halted,
+              "断电后两路均不再采集")
+
+        # After the power cut, both paths refuse a re-send and the re-send
+        # lists must not change.
+        resend_a_before = page.inner_text('#card-collector_a .resend-list')
+        resend_b_before = page.inner_text('#card-collector_b .resend-list')
+        page.fill('#card-collector_a .push-value', "91")
+        page.click('#card-collector_a .push-btn')
+        page.wait_for_timeout(300)
+        page.fill('#card-collector_b .push-value', "92")
+        page.click('#card-collector_b .push-btn')
+        page.wait_for_timeout(1200)   # old 4 s write delays would have expired
+        log_text = page.inner_text("#log")
+        check("拒收新读数" in log_text, "断电后 A 试送被拒收")
+        check("拒收新读数" in log_text, "断电后 B 试送被拒收")
+        check(page.inner_text('#card-collector_a .resend-list') == resend_a_before,
+              "断电后迟到写入未改动 A 的补传清单")
+        check(page.inner_text('#card-collector_b .resend-list') == resend_b_before,
+              "断电后迟到写入未改动 B 的补传清单")
         page.screenshot(path="/tmp/drill-failed.png", full_page=True)
+
+        # Reset from the failed state with a slow write delay must be
+        # immediate (no waiting for the old simulated write).
+        start = time.time()
         page.click("#btn-reset")
-        page.wait_for_timeout(900)   # reset reloads the page
+        page.wait_for_function(
+            "document.getElementById('status-badge').textContent === '待命'",
+            timeout=3000,
+        )
+        elapsed = time.time() - start
+        check(elapsed < 1.5, f"断电失败后重置不等旧写入延时 ({elapsed:.2f}s)")
+        check(page.inner_text("#countdown-value") == "--", "重置后倒计时清空")
+        page.wait_for_timeout(300)
+        check(page.inner_text('#card-collector_a .committed-list') == "暂无" and
+              page.inner_text('#card-collector_a .resend-list') == "暂无",
+              "重置后新轮列表为空")
         page.fill("#countdown", "8")
         page.fill("#reserve", "3")
         page.fill("#delay-collector_a", "600")

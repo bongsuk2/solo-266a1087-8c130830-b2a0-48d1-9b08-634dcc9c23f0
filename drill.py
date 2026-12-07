@@ -29,6 +29,13 @@ Invariants enforced here (and covered by tests):
    at least ``close_reserve_s`` seconds left before the deadline.  A close
    attempted sooner is refused while time remains; if the deadline arrives
    with the database still open, the drill is reported as 停机失败.
+4. At the deadline the drill is frozen - immediately, not when the writer
+   happens to wake up.  From that instant (and even a little earlier, via
+   the writer's ``freeze_at`` check) no reading may COMMIT, and both paths
+   refuse new readings.  Readings accepted before the freeze but not committed
+   become ``interrupted`` and stay in their path's ``needs_resend`` list.
+   Nothing accepted after the freeze is registered, so a late write cannot
+   create, remove or alter any list entry and cannot touch the old database.
 """
 
 from __future__ import annotations
@@ -46,15 +53,17 @@ PENDING = "pending"        # queued, no writer claimed it yet
 RUNNING = "running"        # writer claimed it, delay elapsed / transaction pending
 COMMITTED = "committed"
 CANCELLED = "cancelled"
-REJECTED = "rejected"      # refused because the collector was stopped
+INTERRUPTED = "interrupted"  # power lost before COMMIT; must be re-transmitted
+REJECTED = "rejected"      # refused because the collector was stopped/halted
 
-FINAL_STATES = (COMMITTED, CANCELLED, REJECTED)
+FINAL_STATES = (COMMITTED, CANCELLED, REJECTED, INTERRUPTED)
 
 # Collector lifecycle states
 IDLE_C = "idle"            # before the alarm: not acquiring yet
 COLLECTING = "collecting"
 DRAINING = "draining"
 STOPPED = "stopped"
+HALTED = "halted"          # deadline hit: never accepts another reading
 
 # Drill lifecycle states
 IDLE = "idle"
@@ -93,6 +102,7 @@ def _public(rec: dict) -> dict:
         "status": rec["status"],
         "committed_at": _ts(rec.get("committed_at")),
         "cancelled_at": _ts(rec.get("cancelled_at")),
+        "interrupted_at": _ts(rec.get("interrupted_at")),
     }
 
 
@@ -107,6 +117,14 @@ class IngestWorker:
         self._readings: Dict[str, dict] = {}
         self._delays: Dict[str, int] = {}
         self._closed = False
+        self._frozen = False
+        # Hard timestamp for the power-cut.  Even while another thread has
+        # not yet flipped the flags, a write that reaches COMMIT after this
+        # instant must not land: the clock is authoritative, not the flag.
+        self._freeze_at: Optional[float] = None
+        # Set when power is cut / the worker is closed: wakes the writer out
+        # of a simulated write delay instead of sleeping through it.
+        self._cut = threading.Event()
         self._conn: Optional[sqlite3.Connection] = None
         self._thread = threading.Thread(
             target=self._run, name="ingest-writer", daemon=True
@@ -187,6 +205,43 @@ class IngestWorker:
             r["cancelled_at"] = _now()
             return True
 
+    # -- power-cut freeze -------------------------------------------------
+    def freeze(self, freeze_at: Optional[float] = None) -> List[str]:
+        """Power is gone: commit nothing more, ever.
+
+        Sets the hard cut-off, refuses later claims and turns every
+        accepted-but-uncommitted reading into ``interrupted`` (which keeps
+        it on the path's re-send list).  Returns the affected ids.
+        ``freeze_at`` defaults to now; the drill passes the deadline so a
+        close that finished just *before* the deadline is never undone.
+        """
+        at = _now() if freeze_at is None else freeze_at
+        with self._lock:
+            if self._freeze_at is None or at < self._freeze_at:
+                self._freeze_at = at
+            self._frozen = True
+            self._cut.set()
+            interrupted = []
+            for rec in self._readings.values():
+                if rec["status"] in (PENDING, RUNNING):
+                    rec["status"] = INTERRUPTED
+                    rec["interrupted_at"] = _now()
+                    interrupted.append(rec["id"])
+            return interrupted
+
+    @property
+    def frozen(self) -> bool:
+        with self._lock:
+            return self._frozen or self._closed
+
+    def _past_freeze(self) -> bool:
+        """Caller must hold ``_lock``."""
+        return (
+            self._frozen
+            or self._closed
+            or (self._freeze_at is not None and _now() >= self._freeze_at)
+        )
+
     def submit(self, batch: List[dict]) -> None:
         """Hand a batch to the writer thread.  Each item: id."""
         self._queue.put(list(batch))
@@ -202,6 +257,14 @@ class IngestWorker:
     def snapshot(self) -> List[dict]:
         with self._lock:
             return [_public(r) for r in self._readings.values()]
+
+    def pending_ids(self) -> List[str]:
+        """Accepted, still uncommitted -> these need re-transmission."""
+        with self._lock:
+            return [
+                r["id"] for r in self._readings.values()
+                if r["status"] in (PENDING, RUNNING)
+            ]
 
     def committed_rows(self) -> List[dict]:
         """Read back the committed rows, even after the writer was closed."""
@@ -236,6 +299,7 @@ class IngestWorker:
         done = threading.Event()
         self._queue.put({"__flush__": done})
         done.wait(8.0)
+        self._cut.set()
         self._queue.put(None)
         self._thread.join(timeout=5)
         with self._lock:
@@ -244,6 +308,30 @@ class IngestWorker:
                 self._conn.commit()
                 self._conn.close()
                 self._conn = None
+
+    def abandon(self) -> None:
+        """Stop the writer without waiting for queued simulated delays.
+
+        Used by reset: the old round is discarded, so a 10 s simulated
+        write delay must not hold up starting the next round.  Anything
+        still queued is dropped (``_closed`` makes every claim fail), the
+        delay wait is woken, and the connection is closed once the writer
+        has exited.  No new rows can be added after this returns.
+        """
+        with self._lock:
+            if self._closed and self._conn is None:
+                return
+            self._closed = True
+            self._cut.set()
+        self._queue.put(None)
+        self._thread.join(timeout=3)
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.commit()
+                finally:
+                    self._conn.close()
+                    self._conn = None
 
     # -- writer -----------------------------------------------------------
     def _run(self) -> None:
@@ -270,12 +358,12 @@ class IngestWorker:
             for entry in batch:
                 rec = self._readings.get(entry["id"]) if isinstance(entry, dict) else None
                 if rec and rec["status"] == RUNNING:
-                    rec["status"] = CANCELLED
-                    rec["cancelled_at"] = _now()
+                    rec["status"] = INTERRUPTED
+                    rec["interrupted_at"] = _now()
 
     def _claim(self, reading_id: str) -> bool:
         with self._lock:
-            if self._closed:
+            if self._past_freeze():
                 return False
             rec = self._readings.get(reading_id)
             if rec is None or rec["status"] != PENDING:
@@ -291,10 +379,17 @@ class IngestWorker:
             if not self._claim(rid):
                 continue
             # Simulated per-path write latency.  No lock is held here, so a
-            # cancellation can land while this write is "in flight".
+            # cancellation can land while this write is "in flight".  The
+            # wait is interruptible: a power cut stops it at once.
             delay = self.delay_for(item.get("collector") or "")
             if delay > 0:
-                time.sleep(delay)
+                if self._cut.wait(delay):
+                    with self._lock:
+                        rec = self._readings.get(rid)
+                        if rec is not None and rec["status"] == RUNNING:
+                            rec["status"] = INTERRUPTED
+                            rec["interrupted_at"] = _now()
+                    continue
             with self._lock:
                 rec = self._readings.get(rid)
                 if rec is None:
@@ -303,7 +398,13 @@ class IngestWorker:
                 # delay wins even though this write kept executing.
                 if rid in self._cancelled or rec["status"] == CANCELLED:
                     continue
-                if self._closed or self._conn is None:
+                # The clock, not just the flag, decides whether power is
+                # still on.  Anything reaching COMMIT at/after the cut-off
+                # is interrupted, never written.
+                if self._past_freeze():
+                    if rec["status"] == RUNNING:
+                        rec["status"] = INTERRUPTED
+                        rec["interrupted_at"] = _now()
                     continue
                 try:
                     self._conn.execute(
@@ -347,6 +448,23 @@ class Collector:
         assert self._worker is not None
         return self._worker
 
+    def reopen(self, delay_ms: int, drain_timeout_s: float = 5.0) -> None:
+        """Start over for a new round after a reset (fresh database).
+
+        The reading-id sequence continues (``R-A-0001`` must never name two
+        different readings), but the old round's history is dropped so the
+        page shows only the current round's lists.
+        """
+        with self._lock:
+            self.state = IDLE_C
+            self.delay_ms = int(delay_ms)
+            self.stopped_at = None
+            self.drain_started_at = None
+            self.drain_confirmed_at = None
+            self.drain_timeout_s = float(drain_timeout_s)
+            self.history = {}
+            self._pending = set()
+
     # -- producing readings ------------------------------------------------
     def take_reading(self, value: Optional[float] = None) -> dict:
         """Normal acquisition tick."""
@@ -360,8 +478,10 @@ class Collector:
 
     def _accept(self, value: float, source: str) -> dict:
         with self._lock:
-            if self.state != COLLECTING:
-                # Refuse while draining or stopped: 排空后拒收新读数.
+            # Refuse while draining, stopped, halted or after a power cut:
+            # no reading may be accepted once the shutdown path has begun
+            # or the deadline has passed.
+            if self.state != COLLECTING or self.worker.frozen:
                 return {"id": None, "status": REJECTED, "collector": self.name}
             rid = _next_id(self.name, next(self._seq))
             self.worker.register(rid, self.name, float(value))
@@ -387,6 +507,23 @@ class Collector:
             self.state = DRAINING
             self.stopped_at = _now()
             self.drain_started_at = _now()
+            return True
+
+    def halt(self) -> bool:
+        """Deadline reached: stop accepting instantly, from any state.
+
+        Returns True when this call is what stopped the path.
+        """
+        with self._lock:
+            if self.state in (STOPPED, HALTED):
+                return False
+            # A path that was never stopped gets its stop timestamp now,
+            # so the page still shows when it actually stopped accepting.
+            if self.stopped_at is None:
+                self.stopped_at = _now()
+            if self.drain_started_at is None:
+                self.drain_started_at = self.stopped_at
+            self.state = HALTED
             return True
 
     def drain(self) -> None:
@@ -430,6 +567,7 @@ class Collector:
                 rec["status"] = detail["status"]
                 rec["committed_at"] = detail["committed_at"]
                 rec["cancelled_at"] = detail["cancelled_at"]
+                rec["interrupted_at"] = detail["interrupted_at"]
             self._pending = {
                 rid for rid, rec in self.history.items()
                 if rec["status"] not in FINAL_STATES
@@ -471,15 +609,20 @@ class Collector:
                 rid for rid, r in self.history.items()
                 if r["status"] == COMMITTED
             )
-            # A cancelled write was never committed, so its reading still
-            # needs re-transmission.  Rejected readings were never accepted.
+            # A cancelled or interrupted write was never committed, so its
+            # reading still needs re-transmission.  Rejected readings were
+            # never accepted.
             needs_resend = sorted(
                 rid for rid, r in self.history.items()
-                if r["status"] in (PENDING, RUNNING, CANCELLED)
+                if r["status"] in (PENDING, RUNNING, CANCELLED, INTERRUPTED)
             )
             cancelled = sorted(
                 rid for rid, r in self.history.items()
                 if r["status"] == CANCELLED
+            )
+            interrupted = sorted(
+                rid for rid, r in self.history.items()
+                if r["status"] == INTERRUPTED
             )
             return {
                 "name": self.name,
@@ -494,6 +637,7 @@ class Collector:
                 ),
                 "committed": committed,
                 "cancelled": cancelled,
+                "interrupted": interrupted,
                 "needs_resend": needs_resend,
                 "rejected": sorted(
                     rid for rid, r in self.history.items()
@@ -520,6 +664,7 @@ class Drill:
         self.closed_at: Optional[float] = None
         self.failure_reason: Optional[str] = None
         self._closing = False
+        self._reset_done = False
         self._watchdog: Optional[threading.Thread] = None
 
     # -- configuration ------------------------------------------------------
@@ -592,7 +737,7 @@ class Drill:
         if deadline is None:
             return
         while True:
-            time.sleep(0.05)
+            time.sleep(0.02)
             with self._lock:
                 if self.state in (CLOSED, FAILED, RESERVED):
                     return
@@ -600,14 +745,36 @@ class Drill:
                 break
         # Deadline reached with the database still open: 停机失败.  This
         # verdict is final - no late close may mask the missed deadline.
+        # The freeze is applied *now*, so both paths stop accepting at once
+        # and the writer can never commit anything that arrives late.
+        self._fail_shutdown(
+            "断电时刻已到，数据库仍未关闭（两路未完成停收排空或"
+            "在途写入未确认）"
+        )
+
+    def _fail_shutdown(self, reason: str) -> dict:
+        """Declare 停机失败 and freeze the drill (idempotent, race-safe).
+
+        The watchdog and an explicit close attempt may race here; whichever
+        wins leaves the same state.  Everything accepted but not committed
+        becomes ``interrupted`` and stays on its path's re-send list.
+        """
         with self._lock:
-            if self.state not in (CLOSED, FAILED, RESERVED):
-                self.state = FAILED
-                if not self.failure_reason:
-                    self.failure_reason = (
-                        "断电时刻已到，数据库仍未关闭（两路未完成停收排空或"
-                        "在途写入未确认）"
-                    )
+            if self.state in (CLOSED, FAILED, RESERVED):
+                # Already closed or already failed: never overwrite history.
+                return self.snapshot()
+            self.state = FAILED
+            if not self.failure_reason:
+                self.failure_reason = reason
+            deadline = self.deadline_at
+            # Freeze fails closed under the drill lock: the commit cut-off
+            # is the deadline itself, so a write that was already inside
+            # its delay when the verdict was rendered is stopped rather
+            # than saved, and no push can be accepted from this instant.
+            self.worker.freeze(deadline if deadline is not None else _now())
+        for c in self.collectors.values():
+            c.halt()
+        return self.snapshot()
 
     # -- phase 2: stop collecting -------------------------------------------
     def stop_collector(self, name: str) -> dict:
@@ -661,11 +828,17 @@ class Drill:
             if self._closing or self.state in (CLOSED, FAILED, IDLE, RESERVED):
                 return self.snapshot()
             self._closing = True
+            # Pin the worker: a concurrent reset swaps self.worker and must
+            # not have this close operate on the new round's database.
+            worker = self.worker
         try:
             # Flush guarantees every submitted batch reached the writer,
             # including writes that were waiting out their delay.
-            self.worker.flush()
+            worker.flush()
             with self._lock:
+                if self.state != SHUTTING:
+                    # Reset (or a failure verdict) took over while flushing.
+                    return self.snapshot()
                 remaining = (self.deadline_at or 0.0) - _now()
             ok, reason = self._close_window_ok(remaining)
             if not ok:
@@ -676,15 +849,14 @@ class Drill:
                     with self._lock:
                         self.failure_reason = reason
                     return self.snapshot()
-                # Out of time: this is a shutdown failure.
-                with self._lock:
-                    self.state = FAILED
-                    self.failure_reason = reason
-                return self.snapshot()
+                # Out of time: this is a shutdown failure.  Freeze first so
+                # the writes that just flushed are cut off exactly at the
+                # deadline rather than slipping in after the verdict.
+                return self._fail_shutdown(reason)
             with self._lock:
                 self.state = RESERVED
                 self.reserved_at = _now()
-            self.worker.close()
+            worker.close()
             with self._lock:
                 self.state = CLOSED
                 self.closed_at = _now()
@@ -732,6 +904,32 @@ class Drill:
                 "server_time": _now(),
             }
             return out
+
+    # -- reset -------------------------------------------------------------
+    def reset(self) -> None:
+        """Tear down this round without waiting for simulated delays.
+
+        The old writer is abandoned (queued writes and the current
+        simulated delay are dropped), and the old collectors are halted so
+        their acquisition loops exit.  Nothing committed before this call
+        is touched: it stays in the old SQLite file.  The caller builds the
+        next round on a fresh ``IngestWorker``; this object is discarded.
+        """
+        with self._lock:
+            if self._reset_done:
+                return
+            self._reset_done = True
+            self.alarm_at = None
+            self.deadline_at = None
+            self.stop_requested_at = None
+            self.reserved_at = None
+            self.closed_at = None
+            self.failure_reason = None
+            self._closing = False
+            old_worker = self.worker
+        for c in self.collectors.values():
+            c.halt()
+        old_worker.abandon()
 
     def committed_rows(self) -> List[dict]:
         return self.worker.committed_rows()

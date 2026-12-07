@@ -107,6 +107,60 @@ def main():
     print("  A committed:", rows["snapshot"]["collectors"][0]["committed"])
     print("  B committed:", rows["snapshot"]["collectors"][1]["committed"])
 
+    # -- power-cut path -----------------------------------------------------
+    # Deadline arrives without a close: both paths must freeze, late pushes
+    # must be refused, and the re-send lists must not move afterwards.
+    code, _ = call("/api/reset", {}, "POST")
+    assert code == 200
+    code, _ = call("/api/configure", {
+        "countdown_s": 3, "close_reserve_s": 1,
+        "delays": {"collector_a": 2000, "collector_b": 2000},
+    }, "POST")
+    assert code == 200
+    _, snap = call("/api/alarm", {}, "POST")
+    time.sleep(0.3)
+    _, ra = call("/api/push/collector_a", {"value": 30.0}, "POST")
+    _, rb = call("/api/push/collector_b", {"value": 31.0}, "POST")
+    rid_a, rid_b = ra["reading"]["id"], rb["reading"]["id"]
+    assert rid_a and rid_b, (ra, rb)
+    snap = wait_state("failed", timeout=8)
+    lists_before = {
+        c["name"]: (c["needs_resend"], c["committed"]) for c in snap["collectors"]
+    }
+    assert rid_a in lists_before["collector_a"][0], lists_before
+    assert rid_b in lists_before["collector_b"][0], lists_before
+    assert all(c["state"] in ("stopped", "halted") for c in snap["collectors"])
+    _, la = call("/api/push/collector_a", {"value": 32.0}, "POST")
+    _, lb = call("/api/push/collector_b", {"value": 33.0}, "POST")
+    assert la["reading"]["status"] == "rejected", la
+    assert lb["reading"]["status"] == "rejected", lb
+    time.sleep(2.5)   # the simulated write delays have long expired
+    _, snap = call("/api/state")
+    for c in snap["collectors"]:
+        assert (c["needs_resend"], c["committed"]) == lists_before[c["name"]], c
+        assert c["in_flight"] == [], c
+    _, rows = call("/api/readings")
+    db_ids = {r["reading_id"] for r in rows["committed"]}
+    assert rid_a not in db_ids and rid_b not in db_ids
+    _, snap = call("/api/close", {}, "POST")
+    assert snap["state"] == "failed" and snap["closed_at"] is None, snap
+
+    # Reset from the failure must not wait for the old simulated delay.
+    code, _ = call("/api/reset", {}, "POST")
+    assert code == 200
+    code, _ = call("/api/configure", {
+        "countdown_s": 10, "close_reserve_s": 1,
+        "delays": {"collector_a": 8000, "collector_b": 8000},
+    }, "POST")
+    assert code == 200
+    call("/api/alarm", {}, "POST")
+    time.sleep(0.3)
+    started = time.time()
+    code, snap = call("/api/reset", {}, "POST")
+    assert code == 200 and snap["state"] == "idle", snap
+    assert time.time() - started < 1.0, time.time() - started
+    print("POWER-CUT FLOW OK")
+
 
 if __name__ == "__main__":
     main()
